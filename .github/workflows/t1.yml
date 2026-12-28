@@ -1,0 +1,83 @@
+name: T1 nobetci
+
+on:
+  schedule:
+    - cron: "3-58/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      hat:
+        description: "Test edilecek hat"
+        default: "T1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: t1-nobetci
+
+jobs:
+  kontrol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Duyurulari kontrol et
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          HAT: ${{ inputs.hat || 'T1' }}
+          ELLE: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          cat > /tmp/kontrol.py <<'PY'
+          import datetime, json, os, pathlib, urllib.request
+
+          URL = "https://api.ibb.gov.tr/MetroIstanbul/api/MetroMobile/V2/GetServiceStatuses"
+          konu = os.environ["NTFY_TOPIC"].strip()
+          hat = os.environ["HAT"].strip().upper()
+          elle = os.environ["ELLE"] == "true"
+
+          def bildir(mesaj):
+              veri = json.dumps({"topic": konu, "title": hat + " Durum",
+                                 "message": mesaj, "priority": 4}).encode()
+              istek = urllib.request.Request("https://ntfy.sh", data=veri,
+                                             headers={"Content-Type": "application/json"})
+              urllib.request.urlopen(istek, timeout=30).read()
+
+          istek = urllib.request.Request(URL, headers={"User-Agent": "t1-nobetci",
+                                                       "Accept": "application/json"})
+          cevap = json.load(urllib.request.urlopen(istek, timeout=30))
+          if not cevap.get("Success"):
+              raise SystemExit("Servis hata dondurdu: " + str(cevap.get("Error")))
+
+          yeni = sorted({(d.get("Description") or "").strip()
+                         for d in cevap.get("Data") or []
+                         if (d.get("LineName") or "").upper() == hat} - {""})
+
+          # Elle calistirma: her zaman bildirim yollar, hafizayi degistirmez
+          if elle:
+              bildir("TEST: " + ("\n\n".join(yeni) or hat + " icin duyuru yok"))
+              raise SystemExit(0)
+
+          dosya = pathlib.Path("durum.json")
+          eski = json.loads(dosya.read_text())["duyurular"] if dosya.exists() else []
+
+          eklenen = [m for m in yeni if m not in eski]
+          if eklenen:
+              bildir("\n\n".join(eklenen))
+          elif eski and not yeni:
+              bildir(hat + " duyurusu kaldırıldı.")
+
+          ay = datetime.date.today().strftime("%Y-%m")
+          dosya.write_text(json.dumps({"ay": ay, "duyurular": yeni},
+                                      ensure_ascii=False, indent=1))
+          PY
+          python3 /tmp/kontrol.py
+
+      - name: Hafizayi kaydet
+        run: |
+          [ -f durum.json ] || exit 0
+          git add durum.json
+          git diff --cached --quiet && exit 0
+          git config user.name "t1-nobetci"
+          git config user.email "actions@users.noreply.github.com"
+          git commit -m "durum guncellendi"
+          git push
